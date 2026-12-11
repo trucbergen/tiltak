@@ -1658,7 +1658,7 @@ if not st.session_state.messages:
         with col:
             if st.button(example, key="example_" + str(examples.index(example)), use_container_width=True):
                 example_clicked = example
-    st.caption("Ikke skriv personopplysninger. Kontroller viktige detaljer hos kommunen.")
+    st.caption("Ikke skriv person- eller virksomhetssensitive opplysninger. Kontroller viktige detaljer hos kommunen.")
 
 for i, message in enumerate(st.session_state.messages):
     with st.chat_message(message["role"]):
