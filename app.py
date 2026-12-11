@@ -8,6 +8,7 @@ Secrets: GROQ_API_KEY.
 from __future__ import annotations
 
 import html
+import streamlit.components.v1 as components
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from urllib.parse import quote
 
 import streamlit as st
 
-st.set_page_config(page_title="Kommunal dokumentassistent", page_icon="🔎", layout="centered")
+st.set_page_config(page_title="Kommunal dokumentassistent", page_icon="🔎", layout="wide", initial_sidebar_state="auto")
 # Databasen ligger i samme mappe som app.py (lokalt og i Streamlit Cloud).
 DB_PATH = Path(__file__).resolve().parent / "bergen_db.db"
 # Vektorfil fra 09_bergen_vektorer.R. Mangler den, brukes bare nokkelordsok.
@@ -56,25 +57,56 @@ SHORT_QUERY_MIN_FTS = 10    # kort spoersmaal + minst saa mange noekkelordtreff 
 SEARCH_METHOD = "Hybrid"
 GROQ_MODEL = "openai/gpt-oss-120b"  # Alternativ: "llama-3.3-70b-versatile"
 TRANSIENT_STATUS = ("408", "429", "500", "502", "503", "504")
-AI_SOURCES = 6
-SHOW_SOURCES = 10  # antall dokumenter som vises under «Kilder» foerst
-SOURCES_MAX = 50   # inntil saa mange dokumenter i kildelisten (Mest aktuelt + Andre treff)
+AI_SOURCES = 5
+SHOW_SOURCES = 5  # antall dokumenter som vises under «Kilder» foerst
+SOURCES_MAX = 30   # antall dokumenter per utvidelse i kildelisten
 # Vage spoersmaal: mange treff spredt over mange deler av nettstedet -> be brukeren avgrense
 VAGUE_MIN_HITS = 100       # minst saa mange noekkelordtreff
 VAGUE_MAX_WORDS = 3        # og hoeyst saa mange innholdsord i spoersmaalet
 VAGUE_MIN_SECTIONS = 5     # treffene fordeler seg paa minst saa mange omraader ...
 VAGUE_MAX_SHARE = 0.35     # ... og ingen omraade har mer enn denne andelen
 MAX_CANDIDATES = 15
-MAX_LIST_RESULTS = 250
+MAX_LIST_RESULTS = 300
 PAGE_SIZE = 10  # dokumenter per side i kildelisten
-MAX_CONTEXT_CHARS = 1900
+MAX_CONTEXT_CHARS = 1200
 # gpt-oss bruker tokens paa intern resonnering for selve svaret: god margin.
-GROQ_MAX_OUTPUT_TOKENS = 4000
+GROQ_MAX_OUTPUT_TOKENS = 2000
 GROQ_REASONING_EFFORT = "low"  # gpt-oss: low / medium / high
 STOPWORDS = set("skjer skjera hva hvilke hvilken hvilket hvordan hvor hvem hvorfor finnes fins har er det den de der som for til fra med om og eller i på av et en jeg vi kan man du dere meg oss blir bli kommunen kommune noen noe innen ved hos gjennom skal vil kunne være the a må ble finn her ei kommuner bydel bydelen bor trenger tilbyr tilbudet sine deres vår vårt".split())
 
 st.markdown("""<style>
-.block-container {max-width: 860px; padding-top: 2.2rem; padding-bottom: 5rem;}
+/* Bredere sidepanel paa PC, uten aa presse innholdet paa mobil. */
+section[data-testid="stSidebar"] {width: 380px !important; min-width: 380px !important;}
+section[data-testid="stSidebar"] > div {width: 380px !important;}
+/* Fjern unodvendig luft over menyen, og bruk tettere avstand mellom feltene. */
+section[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {
+  padding-top: .35rem !important;
+  padding-bottom: .65rem !important;
+}
+section[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: .55rem !important;}
+section[data-testid="stSidebar"] h1 {font-size: 1.22rem !important; margin: 0 !important; padding: 0 !important;}
+section[data-testid="stSidebar"] hr {margin: .35rem 0 !important;}
+/* Noytrale handlingsknapper: mindre dominerende enn rod primarfarge. */
+section[data-testid="stSidebar"] button[kind="secondaryFormSubmit"],
+section[data-testid="stSidebar"] button[kind="secondary"] {
+  border-color: #a3adba;
+  background: #cbd1d8;
+  color: #263445;
+  font-weight: 600;
+}
+section[data-testid="stSidebar"] button[kind="secondaryFormSubmit"]:hover,
+section[data-testid="stSidebar"] button[kind="secondary"]:hover {
+  border-color: #8795a5;
+  background: #b9c2cc;
+  color: #172638;
+}
+.block-container {max-width: 1150px; padding-top: 1.5rem; padding-bottom: 4rem;}
+@media (max-width: 768px) {
+  section[data-testid="stSidebar"] {width: min(380px, 88vw) !important; min-width: 0 !important;}
+  section[data-testid="stSidebar"] > div {width: 100% !important;}
+  .block-container {padding-left: 1rem; padding-right: 1rem; padding-top: 1rem;}
+  .hero h1 {font-size: 1.45rem;}
+}
 .hero {padding: .6rem 0 .4rem;}
 .hero h1 {font-size: 2rem; letter-spacing: -.035em; margin: 0;}
 .hero p {color: #7a8595; margin-top: .55rem;}
@@ -93,7 +125,7 @@ def secret(name):
 def groq_client(key):
     from groq import Groq
     # max_retries: SDK-en venter og proever igjen ved 429 (for mange forespoersler) og 5xx.
-    return Groq(api_key=key, timeout=60.0, max_retries=3)
+    return Groq(api_key=key, timeout=45.0, max_retries=0)
 
 
 def error_status(exc):
@@ -271,7 +303,7 @@ def search_documents(question):
 
     all_words = words_from_question(question)
     if not all_words:
-        return [], 0, "INGEN"
+        return [], 0, "INGEN", None
 
     # Ord som beskriver selve sporsmalet er viktigere enn generelle uttrykk.
     generic = {
@@ -288,18 +320,30 @@ def search_documents(question):
     if not important:
         important = [w for w in words if w not in generic] or words
 
-    # Lengre fagord har ofte stor verdi, men behold ogsa noen korte ord.
-    core = sorted(important, key=lambda w: (-len(w), words.index(w)))[:6]
+    # Behold sentrale fagord i opprinnelig rekkefolge. For brede spoersmaal
+    # brukes OR mellom temaene i stedet for aa kreve at de finnes sammen.
+    # Fjern generelle sporreord som ellers gir urelaterte treff.
+    broad_generic = {"hvilke", "hvilken", "hvilket", "tjenester", "tjeneste",
+                     "tilbud", "aktiviteter", "aktivitet", "finnes", "særlig"}
+    topical = [w for w in important if w not in broad_generic]
+    core = sorted(topical or important, key=lambda w: (-len(w), words.index(w)))[:8]
+    is_broad = len(topical) >= 4 or len(words_from_question(question)) >= 7
 
     def quote_word(w):
         star = "*" if len(w) >= PREFIX_MIN else ""
         return '"' + w.replace('"', '') + '"' + star
 
-    # Soketrinn: alle ord, de viktigste tre, sa minst to av de fem viktigste.
-    queries = [("AND", " AND ".join(map(quote_word, words)))]
-    if len(core) >= 3:
+    # Brede spoersmaal: tell alle dokumenter som matcher minst ett fagtema.
+    # Begrens bare kandidatlisten til MAX_LIST_RESULTS, ikke COUNT(*).
+    # Et presist AND-uttrykk brukes fortsatt for korte, konkrete spoersmaal.
+    queries = []
+    if is_broad:
+        queries.append(("BREDE_TEMA", " OR ".join(map(quote_word, core))))
+    else:
+        queries.append(("AND", " AND ".join(map(quote_word, words))))
+    if not is_broad and len(core) >= 3:
         queries.append(("KJERNE", " AND ".join(map(quote_word, core[:3]))))
-    if len(core) >= 2:
+    if not is_broad and len(core) >= 2:
         pairs = list(combinations(core[:5], 2))
         pair_query = " OR ".join(
             "(" + quote_word(x) + " AND " + quote_word(y) + ")"
@@ -310,7 +354,7 @@ def search_documents(question):
         # har begge ordene). BM25 rangerer sider med flest og sjeldnest ord oeverst.
         if len(core) <= 3:
             queries.append(("MINST_1", " OR ".join(map(quote_word, core[:5]))))
-    elif len(core) == 1:
+    elif not is_broad and len(core) == 1:
         queries.append(("ETT_FAGORD", quote_word(core[0])))
 
     # FTS5 bm25: lavere verdi er bedre. Tittel, tema og malgruppe
@@ -339,8 +383,10 @@ def search_documents(question):
     bonus_parts.append(f"(CASE WHEN d.url LIKE '%/innbyggerhjelpen/%' THEN {SERVICE_BONUS} ELSE 0 END)")
     bonus_sql = " + ".join(bonus_parts) or "0"
 
+    extras = ",".join(f"d.{c}" for c in document_filter_fields())
+    extras = ("," + extras) if extras else ""
     sql = f"""SELECT d.doc_id,d.tittel,d.url,d.oppsummering,d.tekstutdrag,
-                      d.tema,d.malgruppe,d.informasjonstype,d.kommune,d.dokumentdato,
+                      d.tema,d.malgruppe,d.informasjonstype,d.kommune,d.dokumentdato{extras},
                       {bm25} AS score
                FROM documents_fts_full
                JOIN documents d ON d.rowid=documents_fts_full.rowid
@@ -359,74 +405,8 @@ def search_documents(question):
             rows = con.execute(
                 sql, (expr, *bonus_params, MAX_LIST_RESULTS)
             ).fetchall()
-            return [dict(row) for row in rows], total, mode
-    return [], 0, "INGEN"
-
-    # Ord som beskriver selve sporsmalet er viktigere enn generelle uttrykk.
-    generic = {
-        "bergen", "bergens", "dokument", "dokumenter", "dokumentasjon",
-        "informasjon", "opplysninger", "kommunale", "kommunal", "eksempel",
-        "eksempler", "sammenlign", "forklar", "sporsmal", "spørsmål",
-        "oppgi", "kilder", "kilde", "aktuelle", "mulige", "spesifikke",
-    }
-    important = [w for w in words if w not in generic and not w.isdigit()]
-    if not important:
-        important = [w for w in words if w not in generic] or words
-
-    # Lengre fagord har ofte stor verdi, men behold ogsa noen korte ord.
-    core = sorted(important, key=lambda w: (-len(w), words.index(w)))[:6]
-    quote_word = lambda w: '"' + w.replace('"', '') + '"'
-
-    # Soketrinn: alle ord, de viktigste tre, sa minst to av de fem viktigste.
-    queries = [("AND", " AND ".join(map(quote_word, words)))]
-    if len(core) >= 3:
-        queries.append(("KJERNE", " AND ".join(map(quote_word, core[:3]))))
-    if len(core) >= 2:
-        pairs = list(combinations(core[:5], 2))
-        pair_query = " OR ".join(
-            "(" + quote_word(x) + " AND " + quote_word(y) + ")"
-            for x, y in pairs
-        )
-        queries.append(("MINST_2", pair_query))
-    elif len(core) == 1:
-        queries.append(("ETT_FAGORD", quote_word(core[0])))
-
-    # FTS5 bm25: lavere verdi er bedre. Tittel, tema og malgruppe
-    # prioriteres, men selve dokumentteksten teller fortsatt.
-    bm25 = "bm25(documents_fts_full, 8.0, 1.0, 5.0, 3.0, 2.0, 4.0, 2.0, 2.0)"
-    bonus_parts, bonus_params = [], []
-    for word in core[:5]:
-        for field, weight in (("tittel", 6), ("tema", 4), ("malgruppe", 3)):
-            bonus_parts.append(
-                f"(CASE WHEN lower(coalesce(d.{field},'')) LIKE ? THEN {weight} ELSE 0 END)"
-            )
-            bonus_params.append("%" + word + "%")
-    bonus_parts.append(f"(CASE WHEN d.url LIKE '%/innbyggerhjelpen/%' THEN {SERVICE_BONUS} ELSE 0 END)")
-    bonus_sql = " + ".join(bonus_parts) or "0"
-
-    sql = f"""SELECT d.doc_id,d.tittel,d.url,d.oppsummering,d.tekstutdrag,
-                      d.tema,d.malgruppe,d.informasjonstype,d.kommune,d.dokumentdato,
-                      {bm25} AS score
-               FROM documents_fts_full
-               JOIN documents d ON d.rowid=documents_fts_full.rowid
-               WHERE documents_fts_full MATCH ?
-               ORDER BY ({bm25} - ({bonus_sql})),d.doc_id LIMIT ?"""
-
-    with connect() as con:
-        con.row_factory = sqlite3.Row
-        for mode, expr in queries:
-            total = con.execute(
-                "SELECT COUNT(*) FROM documents_fts_full WHERE documents_fts_full MATCH ?",
-                (expr,),
-            ).fetchone()[0]
-            if total == 0:
-                continue
-            rows = con.execute(
-                sql, (expr, *bonus_params, MAX_LIST_RESULTS)
-            ).fetchall()
-            return [dict(row) for row in rows], total, mode
-    return [], 0, "INGEN"
-
+            return [dict(row) for row in rows], total, mode, expr
+    return [], 0, "INGEN", None
 
 # ---------------------------------------------------------------------------
 # Semantisk sok
@@ -568,11 +548,13 @@ def fetch_documents(doc_ids):
     if not doc_ids:
         return []
     marks = ",".join("?" * len(doc_ids))
+    extras = ",".join(document_filter_fields())
+    extras = ("," + extras) if extras else ""
     with connect() as con:
         con.row_factory = sqlite3.Row
         rows = con.execute(
             f"""SELECT doc_id,tittel,url,oppsummering,tekstutdrag,tema,malgruppe,
-                       informasjonstype,kommune,dokumentdato
+                       informasjonstype,kommune,dokumentdato{extras}
                 FROM documents WHERE doc_id IN ({marks})""", list(doc_ids)).fetchall()
     by_id = {r["doc_id"]: dict(r) for r in rows}
     return [by_id[d] for d in doc_ids if d in by_id]
@@ -594,18 +576,93 @@ def rrf_merge(*rankings, k=RRF_K, weights=None):
     return sorted(scores, key=lambda d: (-round(scores[d], 12), first_rank.get(d, 10**9), d))
 
 
+# Filtre leses fra dokumentdatabasen. Ingen ny AI-kjoring er nodvendig.
+BYDELER_VALG = ["Arna", "Bergenhus", "Fana", "Fyllingsdalen", "Laksevåg", "Ytrebygda", "Årstad", "Åsane"]
+MALGRUPPE_VALG = ["Alle", "Barn og unge", "Eldre", "Voksne", "Familier", "Personer med funksjonsnedsettelse"]
+MALGRUPPE_ORD = {
+    "Barn og unge": ("barn", "unge", "ungdom", "elev", "tenår", "0-17", "13-23"),
+    "Eldre": ("eldre", "senior", "pensjonist", "demens"),
+    "Voksne": ("voksne", "voksen"),
+    "Familier": ("familie", "foreldre", "foresatte"),
+    "Personer med funksjonsnedsettelse": ("funksjonsnedsett", "funksjonshemm", "tilrettelegg"),
+}
+
+
+def document_columns():
+    with connect() as con:
+        return {r[1] for r in con.execute("PRAGMA table_info(documents)")}
+
+
+def document_filter_fields():
+    cols = document_columns()
+    return [c for c in ("bydeler", "bydel_omfang", "geografi") if c in cols]
+
+
+def information_types():
+    with connect() as con:
+        return [r[0] for r in con.execute(
+            "SELECT DISTINCT informasjonstype FROM documents "
+            "WHERE informasjonstype IS NOT NULL AND trim(informasjonstype) <> '' "
+            "ORDER BY informasjonstype")]
+
+
+def filter_and_sort_documents(docs, malgruppe="Alle", omrade="Hele Bergen",
+                              informasjonstype="Alle", sortering="Mest relevant"):
+    """Rask lokal filtrering av lagrede kandidater; ingen database- eller AI-kall.
+
+    Informasjonstype er et eksakt filter. Målgruppe og område prioriteres,
+    slik at generelle/kommuneomfattende tilbud ikke forsvinner ved nulltreff.
+    """
+    def normal(value):
+        return str(value or "").casefold().strip()
+
+    selected = [d for d in docs if informasjonstype == "Alle" or
+                normal(d.get("informasjonstype")) == normal(informasjonstype)]
+
+    def relevance(d):
+        points = 0
+        if malgruppe != "Alle":
+            terms = MALGRUPPE_ORD.get(malgruppe, ())
+            target = normal(d.get("malgruppe"))
+            title = normal(d.get("tittel"))
+            if any(term in target for term in terms):
+                points += 10
+            elif any(term in title for term in terms):
+                points += 4
+        if omrade != "Hele Bergen":
+            place = normal(omrade)
+            bydeler = [x.strip() for x in re.split(r"[;,|]", normal(d.get("bydeler")))]
+            geo = normal(d.get("geografi"))
+            title = normal(d.get("tittel"))
+            scope = normal(d.get("bydel_omfang"))
+            if place in bydeler or place in geo or place in title:
+                points += 15
+            elif scope in ("hele kommunen", "hele bergen", "alle bydeler"):
+                points += 3
+        return points
+
+    # Python-sortering er stabil: ved lik prioritet beholdes opprinnelig søkerangering.
+    selected.sort(key=relevance, reverse=True)
+    if sortering == "Nyeste først":
+        def date_key(d):
+            value = str(d.get("dokumentdato") or "")[:10]
+            return value if re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) else ""
+        selected.sort(key=date_key, reverse=True)
+    return selected
+
+
 def run_search(question, method):
     """Returner (dokumenter, antall, modus-tekst, merknad) for valgt sokemetode."""
     if method == "Nøkkelord" or not vectors_available():
-        docs, total, mode = search_documents(question)
+        docs, total, mode, expr = search_documents(question)
         note = None if method == "Nøkkelord" else "Vektorfil mangler; bruker nøkkelordsøk."
-        return docs, total, f"Nøkkelord · {mode}", note
+        return docs, total, f"Nøkkelord · {mode}", note, {"fts_expr": expr, "semantic_ids": []}
     try:
         sem = semantic_doc_ranking(question)
     except Exception as exc:  # modell/vektorfeil: fall tilbake, men si fra
-        docs, total, mode = search_documents(question)
+        docs, total, mode, expr = search_documents(question)
         return docs, total, f"Nøkkelord · {mode}", (
-            f"Semantisk søk feilet ({type(exc).__name__}: {str(exc)[:250]}); bruker nøkkelordsøk.")
+            f"Semantisk søk feilet ({type(exc).__name__}: {str(exc)[:250]}); bruker nøkkelordsøk."), {"fts_expr": expr, "semantic_ids": []}
     sem_ids = [d for d, _ in sem]
     sem_score = dict(sem)
     if method == "Semantisk":
@@ -613,8 +670,8 @@ def run_search(question, method):
         for d in docs:
             d["sem_score"] = sem_score.get(d["doc_id"])
         floor = min((d["sem_score"] for d in docs if d.get("sem_score") is not None), default=0)
-        return docs, len(docs), f"Semantisk (likhet ≥ {floor:.2f})", None
-    fts_docs, fts_total, fts_mode = search_documents(question)
+        return docs, len(docs), f"Semantisk (likhet ≥ {floor:.2f})", None, {"fts_expr": None, "semantic_ids": sem_ids}
+    fts_docs, fts_total, fts_mode, fts_expr = search_documents(question)
     fts_ids = [d["doc_id"] for d in fts_docs]
     # Kort spoersmaal: semantisk soek brukes ikke naar noekkelord gir mange treff, og heller ikke
     # naar de gir 0 (da gir semantisk soek tilfeldige sider som «luftkvalitet» for et feilstavet ord).
@@ -632,7 +689,36 @@ def run_search(question, method):
                           else "nøkkelord" if d["doc_id"] in fts_set else "semantisk")
     floor = min(sem_score.values(), default=0)
     return docs, len(docs), (f"Hybrid · {fts_mode} ({fts_total} FTS-treff) + semantisk "
-                             f"({len(sem_ids)} med likhet ≥ {floor:.2f})"), None
+                             f"({len(sem_ids)} med likhet ≥ {floor:.2f})"), None, {"fts_expr": fts_expr, "semantic_ids": sem_ids}
+
+
+def count_full_search_matches(count_context, informasjonstype="Alle"):
+    """Eksakt antall unike dokumenter i hele DB for samme FTS-uttrykk
+    pluss semantiske dokument-ID-er som er valgt av sokemotoren.
+    Andre filtre (malgruppe/bydel) er kun prioritering og teller ikke som avgrensning.
+    """
+    ctx = count_context or {}
+    expr = ctx.get("fts_expr")
+    sem_ids = list(dict.fromkeys(ctx.get("semantic_ids") or []))
+    if not expr and not sem_ids:
+        return 0
+    params = []
+    selects = []
+    if expr:
+        selects.append("SELECT d.doc_id FROM documents_fts_full f "
+                       "JOIN documents d ON d.rowid=f.rowid "
+                       "WHERE documents_fts_full MATCH ?")
+        params.append(expr)
+    if sem_ids:
+        selects.append("SELECT doc_id FROM documents WHERE doc_id IN (" + ",".join("?" for _ in sem_ids) + ")")
+        params.extend(sem_ids)
+    union = " UNION ".join(selects)
+    sql = f"SELECT COUNT(*) FROM ({union}) matches JOIN documents d ON d.doc_id=matches.doc_id"
+    if informasjonstype != "Alle":
+        sql += " WHERE lower(trim(coalesce(d.informasjonstype,''))) = lower(trim(?))"
+        params.append(informasjonstype)
+    with connect() as con:
+        return int(con.execute(sql, params).fetchone()[0])
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +733,101 @@ def url_group(url):
     import urllib.parse
     parts = [p for p in urllib.parse.urlparse(str(url or "")).path.strip("/").split("/") if p]
     return "/".join(parts[:-1]) or "/"
+
+
+ACTIVITY_SECTIONS = ("kultur-idrett-og-fritid", "kultur-og-fritid", "idrett", "fritid")
+ACTIVITY_TERMS = r"aktivitet|fritid|idrett|klubb|kultur|fysak|aktivitetskort|trening|svømm|turn|musikk|ungdomshus"
+HELP_SECTIONS = ("helse-og-omsorg", "barnevern", "avlastning", "sosiale-tjenester")
+WHOLE_CITY_MIN = 5   # dokument med >= 5 navngitte bydeler regnes som bydelsdekkende
+
+
+def rank_for_question(docs, question):
+    """Ranger kilder etter brukerens behov uten aa fjerne dokumenter.
+
+    Rekkefoelge av signaler: (1) hva brukeren spoer etter (aktivitet vs. hjelp),
+    (2) riktig maalgruppe, (3) geografi: kun-i-bydelen > dekker flere bydeler > hele Bergen.
+    Nesten alle sider er «tjeneste» under innbyggerhjelpen, saa nettstedsomraadet
+    (Kultur idrett og fritid / Helse og omsorg) er det som faktisk skiller dem.
+    """
+    q = question.casefold()
+    places = {p for p in PLACE_NAMES if re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", q)}
+    activity = bool(re.search(r"aktivitet|fritid|fritidsklubb|idrett|kulturtilbud|arrangement|trening|hobby", q))
+    wants_offers = bool(re.search(r"hvilke|hvor|finnes|tilbud|tjenest|hjelp|aktivitet|kan jeg", q))
+    research = bool(re.search(r"rapport|forskning|statistikk|undersøk|budsjett|vedtak|politikk|planer", q))
+    youth = ("barn", "unge", "ungdom", "tenår", "elev")
+    elderly = ("eldre", "senior", "pensjonist", "demens")
+    groups, wrong = [], ()
+    if re.search(r"barn|ungdom|unge|tenår|elev", q):
+        groups, wrong = list(youth), elderly + ("pårørende",)
+    elif re.search(r"eldre|senior|pensjonist", q):
+        groups, wrong = list(elderly), youth
+
+    def score(doc):
+        title = str(doc.get("tittel") or "").casefold()
+        summary = str(doc.get("oppsummering") or "").casefold()
+        tema = str(doc.get("tema") or "").casefold()
+        target = str(doc.get("malgruppe") or "").casefold()
+        typ = str(doc.get("informasjonstype") or "").casefold()
+        district = str(doc.get("bydeler") or "").casefold()
+        geo = str(doc.get("geografi") or "").casefold()
+        scope = str(doc.get("bydel_omfang") or "").casefold()
+        url = str(doc.get("url") or "").casefold()
+        pts = 0
+
+        # (2) Maalgruppe
+        if groups:
+            if any(g in target for g in groups):
+                pts += 12
+            elif any(g in title for g in groups):
+                pts += 6
+            elif target and any(w in target for w in wrong):
+                pts -= 25   # f.eks. demens/eldre naar brukeren spoer om barn
+
+        # (3) Geografi: et dokument som lister alle bydeler er i praksis «hele Bergen».
+        if places:
+            n_districts = len([x for x in re.split(r"[;,|]", district) if x.strip()])
+            named = lambda text: any(re.search(r"(?<!\w)" + re.escape(p) + r"(?!\w)", text) for p in places)
+            if named(" ".join((title, url))):
+                pts += 17
+            elif named(" ".join((district, geo))):
+                pts += 17 if n_districts < WHOLE_CITY_MIN else 6
+            elif any(x in scope for x in ("hele kommunen", "hele bergen", "alle bydeler")):
+                pts += 4
+            elif district:
+                pts -= 5  # bare andre navngitte bydeler
+
+        if wants_offers and not research:
+            if "/innbyggerhjelpen/" in url or page_type(url) == "Tjenester":
+                pts += 6 if activity else 16
+            if any(x in typ for x in ("tjeneste", "aktivitet", "tilbud")):
+                pts += 4 if activity else 8
+            if any(x in typ for x in ("rapport", "fagartikkel", "nyhet")):
+                pts -= 14
+            if page_type(url) in ("Politikk", "Nyheter og aktuelt"):
+                pts -= 12
+            policy = page_type(url) == "Politikk" or bool(re.search(
+                r"budsjett|satser på|vedtak|bevilg|handlingsplan|økonomiplan|høring", title))
+            if re.search(r"rapport|kartlegg|undersøk|budsjett|forskning|statistikk|strategi", title):
+                pts -= 13
+            if policy:
+                pts -= 20   # budsjett/politikk beskriver planer, ikke tilbud man kan bruke
+            # (1) Hva brukeren spoer etter: aktivitet teller mest (ikke for budsjettsider).
+            if activity and not policy:
+                in_activity_area = any(s in url for s in ACTIVITY_SECTIONS) or \
+                    re.search(r"fritid|idrett|kultur", tema)
+                title_activity = re.search(ACTIVITY_TERMS, title)
+                if in_activity_area:
+                    pts += 20
+                if title_activity:
+                    pts += 8
+                elif re.search(ACTIVITY_TERMS, summary):
+                    pts += 3
+                if any(s in url for s in HELP_SECTIONS) and not title_activity:
+                    pts -= 12   # hjelpetjenester (familiehjelp, stoettekontakt) er ikke fritidstilbud
+        return pts
+
+    # Stabil sortering: opprinnelig hybridrangering avgjoer ved lik score.
+    return sorted(docs, key=score, reverse=True)
 
 
 def diversify(docs, first_n=SHOW_SOURCES, max_per_group=MAX_PER_GROUP):
@@ -799,6 +980,9 @@ def context(docs):
             f"URL: {doc.get('url') or ''}\nKommune: {doc.get('kommune') or ''}\n"
             f"Tema: {strip_contact(doc.get('tema'))}\nType: {doc.get('informasjonstype') or ''}\n"
             f"Sidetype: {page_type(doc.get('url'))}\n"
+            f"Målgruppe: {doc.get('malgruppe') or 'Ikke spesifisert'}\n"
+            f"Bydeler nevnt: {doc.get('bydeler') or 'Ikke spesifisert'}\n"
+            f"Bydelsomfang (automatisk): {doc.get('bydel_omfang') or 'Ikke spesifisert'}\n"
             f"{('Oppsummering: ' + summary + chr(10) + 'Utdrag: ' + excerpt)[:MAX_CONTEXT_CHARS]}"
         )
     return "\n\n".join(blocks)
@@ -817,6 +1001,23 @@ SYSTEM_PROMPT = (
     "Henvis til kildene med [1], [2] osv. "
     "Bruk bare kildenummer som finnes i dokumentgrunnlaget. "
     "Hver konkret opplysning skal kunne kontrolleres mot kilden. "
+
+    "PRIS OG BETALING: "
+    "Bruk ordet gratis KUN dersom kilden uttrykkelig bekrefter at det aktuelle "
+    "tilbudet er gratis eller kostnadsfritt. At pris ikke er nevnt, er ALDRI "
+    "grunnlag for å anta at tilbudet er gratis. "
+    "Skill tydelig mellom: bekreftet gratis, dokumentert pris, og pris ikke oppgitt. "
+    "Ikke anta at transport, måltider eller materiell er gratis selv om "
+    "selve aktiviteten er gratis. "
+    "PÅMELDING OG HENVISNING: "
+    "Påstå bare at påmelding, søknad eller henvisning kreves eller ikke kreves "
+    "dersom dette står uttrykkelig i kilden. Ellers skriv at det ikke er oppgitt. "
+    "Ikke forveksle manglende dokumentasjon med at kravet ikke finnes. "
+    "GEOGRAFI: "
+    "Skill mellom hvor tilbudet fysisk ligger, og hvem som kan bruke det. "
+    "Et tilbud i Bergen vest er ikke et tilbud i Bergenhus uten uttrykkelig "
+    "dokumentasjon. Tilbud utenfor ønsket bydel skal merkes tydelig og "
+    "bare nevnes dersom kilden bekrefter at målgruppen kan bruke dem. "
 
     "RELEVANS: "
     "Svar direkte på spørsmålet. "
@@ -983,10 +1184,32 @@ def generate_groq(user_prompt, recent):
     # Andre modeller (f.eks. Llama) tar ikke imot disse parameterne.
     extra = ({"reasoning_effort": GROQ_REASONING_EFFORT, "include_reasoning": False}
              if GROQ_MODEL.startswith("openai/gpt-oss") else {})
-    result = groq_client(key).chat.completions.create(
-        model=GROQ_MODEL, messages=messages, temperature=0.1,
-        max_tokens=GROQ_MAX_OUTPUT_TOKENS, extra_body=extra,
-    )
+    # Ett kontrollert forsok paa nytt ved midlertidig feil. SDK-retries er
+    # deaktivert, slik at vi unngaar flere skjulte, dyre foresporsler.
+    for attempt in range(2):
+        try:
+            result = groq_client(key).chat.completions.create(
+                model=GROQ_MODEL, messages=messages, temperature=0.1,
+                max_tokens=GROQ_MAX_OUTPUT_TOKENS, extra_body=extra,
+            )
+            break
+        except Exception as exc:
+            code = error_status(exc)
+            print(f"[groq] forsok={attempt + 1} modell={GROQ_MODEL} "
+                  f"status={code or 'ukjent'} feil={safe_api_error(exc)}", file=sys.stderr)
+            if attempt or not is_transient(exc):
+                raise
+            # Respekter kort Retry-After. Ved lengre rate limit ber vi
+            # brukeren vente fremfor aa holde Streamlit-kallet aapent.
+            headers = getattr(getattr(exc, "response", None), "headers", {}) or {}
+            retry_after = headers.get("retry-after", "")
+            try:
+                wait = float(retry_after) if retry_after else 3.0
+            except (ValueError, TypeError):
+                wait = 3.0
+            if wait > 12:
+                raise
+            time.sleep(max(1.0, wait))
     choice = result.choices[0]
     text = (choice.message.content or "").strip()
     if not text:
@@ -1002,7 +1225,7 @@ def generate_groq(user_prompt, recent):
 def generate(question, docs, history):
     user_prompt = (f"SPØRSMÅL: {question}\n\nKILDER (bruk bare disse):\n{context(docs)}"
                    + FORMAT_REMINDER)
-    recent = [m for m in history[-4:] if m.get("role") in ("user", "assistant") and m.get("content")]
+    recent = [m for m in history[-2:] if m.get("role") in ("user", "assistant") and m.get("content")]
     return generate_groq(user_prompt, recent)
 
 
@@ -1171,19 +1394,28 @@ def render_documents(docs, key, start=1):
             merke = "  :green[✓ Brukt i svaret]" if doc.get("_brukt") else ""
             st.markdown(f"**{i}. {title}**{merke}")
             sti = page_path(doc.get("url"))
-            st.caption(" · ".join(x for x in [page_type(doc.get("url")), sti,
-                                              doc.get("dokumentdato") or "Udatert"] if x))
-            st.text(clean_summary(doc.get("oppsummering") or doc.get("tekstutdrag")))
+            st.caption(" · ".join(str(x) for x in [page_type(doc.get("url")), sti,
+                                                   doc.get("dokumentdato") or "Udatert"] if x))
+            details = [
+                f"Type: {doc.get('informasjonstype')}" if doc.get('informasjonstype') else "",
+                f"Målgruppe: {doc.get('malgruppe')}" if doc.get('malgruppe') else "",
+                f"Bydeler: {doc.get('bydeler')}" if doc.get('bydeler') else "",
+            ]
+            if any(details):
+                st.caption(" · ".join(str(x) for x in details if x))
+            st.markdown(clean_summary(doc.get("oppsummering") or doc.get("tekstutdrag")))
             url = str(doc.get("url") or "").strip()
             if url.startswith(("https://", "http://")):
-                st.link_button("Åpne originaldokument", url)
+                st.link_button("Les på kommunens nettside", url)
     if pages > 1:
-        cols = st.columns([1.3] + [0.5] * pages + [1.3])
+        visible_pages = sorted(set([1, pages] + list(range(max(1, page - 2), min(pages, page + 2) + 1))))
+        st.caption(f"Viser {first + 1}–{min(first + PAGE_SIZE, len(docs))} av {len(docs)} · Side {page} av {pages}")
+        cols = st.columns([1.5] + [0.7] * len(visible_pages) + [1.5])
         if cols[0].button("← Forrige", key=f"{sk}_prev", disabled=page <= 1):
             st.session_state[sk] = page - 1
             st.rerun()
-        for p in range(1, pages + 1):
-            if cols[p].button(str(p), key=f"{sk}_{p}", type="primary" if p == page else "secondary"):
+        for ci, p in enumerate(visible_pages, 1):
+            if cols[ci].button(str(p), key=f"{sk}_{p}", type="primary" if p == page else "secondary"):
                 st.session_state[sk] = p
                 st.rerun()
         if cols[-1].button("Neste →", key=f"{sk}_next", disabled=page >= pages):
@@ -1191,39 +1423,52 @@ def render_documents(docs, key, start=1):
             st.rerun()
 
 
+def date_sort_documents(docs):
+    """Sort newest first; undated documents last, preserving stable source IDs."""
+    def key(d):
+        date = str(d.get("dokumentdato") or "")[:10]
+        return date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", date) else ""
+    return sorted(docs, key=key, reverse=True)
+
+
 def render_assistant(message, idx, show_feedback=True, last=False):
     if message.get("note"):
         st.caption("✏️ " + message["note"])
     st.markdown(message.get("content") or "Ingen svar.")
-    # Vagt spoersmaal: knapper for aa avgrense (som «Avgrens søket» paa kommunens nettside)
-    if message.get("choices") and last:
-        cols = st.columns(min(3, len(message["choices"])))
-        for n, label in enumerate(message["choices"]):
-            with cols[n % len(cols)]:
-                if st.button(label, key=f"ch_{message.get('id')}_{n}", use_container_width=True):
-                    st.session_state["pending_q"] = f"{message.get('query', '')} {label.lower()}".strip()
-                    st.rerun()
-    docs = message.get("sources") or []
-    if docs:
-        st.caption("AI-svar bygger på utdrag fra kommunale dokumenter. Kontroller alltid kildene.")
-        total = message.get("total", len(docs))
-        mid = str(message.get("id") or idx)
-        aktuelt, andre = split_sources(docs, message.get("query") or "")
-        with st.expander(f"📄 Kilder ({len(docs)})"):
-            fane1, fane2 = st.tabs([f"Mest aktuelt ({len(aktuelt)})", f"Andre treff ({len(andre)})"])
-            with fane1:
-                if any(d.get("_brukt") for d in aktuelt):
-                    st.caption("Kildene merket «✓ Brukt i svaret» har samme nummer som [1], [2] … i teksten. "
-                               "Deretter følger sider om samme sted eller samme tema.")
-                render_documents(aktuelt, f"{mid}_a", 1)
-                if not aktuelt:
-                    st.caption("Ingen dokumenter her.")
-            with fane2:
-                st.caption("Disse dokumentene inneholder søkeordene, men svaret bygger ikke på dem. "
-                           "De kan handle om andre temaer, for eksempel et ord som bare nevnes i forbifarten.")
-                render_documents(andre, f"{mid}_b", len(aktuelt) + 1)
-                if not andre:
-                    st.caption("Ingen andre treff.")
+    mid = str(message.get("id") or idx)
+    sources = message.get("sources") or []
+    candidates = message.get("display_docs") or []
+    if sources or candidates:
+        st.caption("Svarene bygger på kommunale dokumenter. Kontroller viktige opplysninger hos kommunen.")
+        st.markdown("**Dokumentasjon**")
+        sort = st.radio("Sorter dokumenter", ["Mest relevant", "Nyeste først"],
+                        key=f"sort_{mid}", horizontal=True)
+        if sources:
+            # Only show documents actually cited. The original [n] number must never change.
+            cited = {int(n) for n in re.findall(r"\[(\d+)\]", message.get("content") or "")}
+            cited_docs = [dict(d, _source_number=i) for i, d in enumerate(sources, 1) if i in cited]
+            if sort == "Nyeste først":
+                cited_docs = date_sort_documents(cited_docs)
+            with st.expander(f"📄 Kilder til svaret ({len(cited_docs)})"):
+                if cited_docs:
+                    st.caption("Kildenummer [1], [2] osv. er de samme som i AI-svaret, også ved datosortering.")
+                    for d in cited_docs:
+                        with st.container(border=True):
+                            st.markdown(f"**[{d['_source_number']}] {html.escape(str(d.get('tittel') or 'Uten tittel'))}**")
+                            st.caption(f"Dokumentdato: {d.get('dokumentdato') or 'Udatert'}")
+                            st.write(clean_summary(d.get("oppsummering") or d.get("tekstutdrag")))
+                            url = str(d.get("url") or "").strip()
+                            if url.startswith(("https://", "http://")):
+                                st.link_button("Les på kommunens nettside", url)
+                else:
+                    st.caption("Ingen kilder ble sitert i AI-svaret.")
+        if candidates:
+            listed = date_sort_documents(candidates) if sort == "Nyeste først" else candidates
+            with st.expander(f"🔎 Se flere dokumenttreff ({len(listed)})"):
+                total = message.get("all_total", len(listed))
+                st.caption(f"Viser {len(listed)} rangerte dokumenter fra søket ({total} treff totalt før kandidatgrensen). "
+                           "Dokumenter uten dato kommer sist ved 'Nyeste først'.")
+                render_documents(listed, f"{mid}_more_{sort}", 1)
     answer_id = message.get("id")
     if show_feedback and answer_id and logging_enabled():
         st.caption("Var svaret nyttig?")
@@ -1238,6 +1483,126 @@ def render_assistant(message, idx, show_feedback=True, last=False):
                 st.caption("✓ Vurderingen er lagret. Skriv gjerne en kommentar.")
 
 
+def scroll_to_latest_answer(max_ms=6000):
+    """Hold the newest user question at the top of the view (question first, answer below).
+
+    Streamlit's chat layout sticks to the bottom when content grows, so a single
+    scroll is overridden. Re-align repeatedly until max_ms, but stop as soon as
+    the user scrolls/touches/presses a key. A nonce forces a fresh iframe each run.
+    """
+    nonce = uuid.uuid4().hex
+    components.html(r"""<script>
+    /* nonce: __NONCE__ */
+    (function () {
+      try {
+        const win = window.parent, doc = win.document;
+        const started = Date.now(), maxDuration = __MAXMS__, gap = 14;
+        let stopped = false, timer = null;
+
+        function stop() {
+          stopped = true;
+          if (timer) window.clearInterval(timer);
+          ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(
+            ev => doc.removeEventListener(ev, stop, true));
+        }
+        ['wheel', 'touchstart', 'keydown', 'mousedown'].forEach(
+          ev => doc.addEventListener(ev, stop, {capture: true, passive: true}));
+
+        function newestUser() {
+          const all = [...doc.querySelectorAll('[data-testid="stChatMessage"]')];
+          const users = all.filter(el =>
+            (el.getAttribute('aria-label') || '').toLowerCase().includes('user') ||
+            !!el.querySelector('[data-testid="stChatMessageAvatarUser"]'));
+          return users.length ? users[users.length - 1] : null;
+        }
+        function scrollers(el) {
+          const out = [];
+          let p = el.parentElement;
+          while (p && p !== doc.body) {
+            const oy = win.getComputedStyle(p).overflowY;
+            if (/(auto|scroll)/.test(oy) && p.scrollHeight > p.clientHeight + 3) out.push(p);
+            p = p.parentElement;
+          }
+          out.push(doc.scrollingElement || doc.documentElement);
+          return out;
+        }
+        function align() {
+          const q = newestUser();
+          if (!q) return;
+          // Room below the conversation so even short answers can sit under the question.
+          const main = q.closest('[data-testid="stMainBlockContainer"]') ||
+                       q.closest('.block-container');
+          if (main) main.style.paddingBottom = 'max(85vh, 720px)';
+          for (const s of scrollers(q)) {
+            const isDoc = s === doc.scrollingElement || s === doc.documentElement;
+            // Streamlit's fixed top bar covers the first ~60px; place the question under it.
+            const header = doc.querySelector('[data-testid="stHeader"], header');
+            const headerBottom = header ? Math.max(0, header.getBoundingClientRect().bottom) : 0;
+            const top = Math.max(isDoc ? 0 : s.getBoundingClientRect().top, headerBottom);
+            const delta = q.getBoundingClientRect().top - top - gap;
+            if (Math.abs(delta) > 2) s.scrollTop += delta;
+          }
+        }
+        function tick() {
+          if (stopped) return;
+          if (Date.now() - started > maxDuration) { stop(); return; }
+          align();
+        }
+        window.setTimeout(tick, 60);
+        timer = window.setInterval(tick, 120);
+      } catch (e) { /* Embedded browser restrictions: leave normal scrolling. */ }
+    })();
+    </script>""".replace("__NONCE__", nonce).replace("__MAXMS__", str(int(max_ms))), height=0)
+
+
+def is_context_followup(question, history):
+    """Only reuse prior sources for genuine follow-up questions.
+
+    A short, standalone question about another service must start a fresh search,
+    even when it is asked in the same chat.
+    """
+    if not any(m.get("role") == "assistant" for m in history):
+        return False
+    q = question.casefold().strip()
+    new_topic = ("noe annet", "helt annet", "nytt tema", "bytte tema", "skifte tema")
+    if any(term in q for term in new_topic):
+        return False
+    references = ("disse", "dem", "de tilbudene", "de aktivitetene", "av dem",
+                  "hvilke av", "hva med dem", "deres", "nevnte", "ovenfor",
+                  "det tilbudet", "dette tilbudet", "den aktiviteten", "de nevnte")
+    if any(re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", q) for term in references):
+        return True
+    # Short follow-ups without an explicit reference, such as "Er det gratis?"
+    # or "Må jeg melde meg på?". Do not anchor broad new subjects.
+    followup_starts = ("er det gratis", "koster det", "hva koster", "må jeg melde",
+                       "må man melde", "hvordan melder", "krever det påmelding",
+                       "er påmelding", "når starter det", "hvor foregår det")
+    return any(q.startswith(term) for term in followup_starts)
+
+
+def contextual_search_query(question, history):
+    """Use previous user question for short follow-ups; do not concatenate recursively."""
+    if not is_context_followup(question, history):
+        return question
+    previous = next((m.get("content", "") for m in reversed(history)
+                     if m.get("role") == "user"), "")
+    return (previous[:400] + " " + question) if previous else question
+
+
+def previous_answer_sources(history):
+    """Only offers actually cited in the last answer may be discussed as 'these'."""
+    previous = next((m for m in reversed(history) if m.get("role") == "assistant"), None)
+    if not previous or str(previous.get("content", "")).startswith("AI-tjenesten"):
+        return []
+    docs = previous.get("sources") or []
+    allowed = set(previous.get("ai_input_ids") or [])
+    pool = [dict(d) for d in docs if d.get("doc_id") is not None
+            and (not allowed or d.get("doc_id") in allowed)][:AI_SOURCES]
+    # Bare tilbud som faktisk ble nevnt ([n]) i forrige svar; ellers alle modellen fikk.
+    cited = {int(n) for n in re.findall(r"\[(\d+)\]", str(previous.get("content") or ""))}
+    shown = [d for i, d in enumerate(docs, 1) if i in cited and d.get("doc_id") is not None]
+    return [dict(d) for d in shown][:AI_SOURCES] or pool
+
 if not DB_PATH.is_file():
     st.error("Dokumentdatabasen er ikke tilgjengelig. Kontakt den som drifter tjenesten.")
     st.stop()
@@ -1251,26 +1616,49 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "session_id" not in st.session_state:
     st.session_state.session_id = uuid.uuid4().hex[:8]
+def ny_samtale():
+    st.session_state.messages = []
+    st.session_state.session_id = uuid.uuid4().hex[:8]
+    st.session_state.pop("pending_q", None)
+    st.session_state.pop("last_search_topic", None)
+    st.session_state.pop("scroll_to_new_answer", None)
 
-head_left, head_right = st.columns([5, 1], vertical_alignment="center")
+
+st.markdown("""<style>
+/* Large readable main column for residents; no mandatory sidebar. */
+.block-container {max-width: 950px; padding-top: 1.3rem;}
+.stChatInput {max-width: 950px;}
+</style>""", unsafe_allow_html=True)
+
+head_left, head_right = st.columns([4, 1.6], vertical_alignment="center")
 with head_left:
-    st.markdown('<div class="hero"><h1>🔎 Kommunal dokumentassistent</h1><p>Spør om tjenester, '
-                'tiltak og dokumenter fra kommuner og offentlige kilder.</p></div>', unsafe_allow_html=True)
+    st.markdown("### 🔎 Finn tilbud i Bergen")
+    st.caption("Kommunale tjenester og aktiviteter · Skriv hvem og hvor i spørsmålet")
 with head_right:
-    if st.session_state.messages and st.button("Ny samtale", use_container_width=True):
-        st.session_state.messages = []
-        st.rerun()
+    st.button("＋ Ny samtale", on_click=ny_samtale, use_container_width=True)
+st.divider()
 
 example_clicked = None
 if not st.session_state.messages:
-    st.caption("Prøv for eksempel:")
-    for ex_col, example in zip(st.columns(len(EXAMPLE_QUESTIONS)), EXAMPLE_QUESTIONS):
-        with ex_col:
-            if st.button(example, use_container_width=True, key=f"ex_{example}"):
+    st.markdown("## Hva kan vi hjelpe deg med?")
+    st.write("Still et spørsmål med egne ord. Skriv gjerne hvem tilbudet gjelder for og hvilken bydel du er interessert i.")
+    st.caption("Still oppfølgingsspørsmål i samme samtale. Trykk «Ny samtale» for å teste et nytt spørsmål uavhengig av tidligere svar.")
+    st.caption("Prøv et eksempel:")
+    examples = [
+        "Hvilke aktiviteter finnes for eldre i Åsane?",
+        "Hvilke fritidsaktiviteter finnes for barn og unge i Fana?",
+        "Hvor kan jeg få hjelp med psykisk helse i Bergen?",
+        "Hvilke gratis aktiviteter finnes i Fyllingsdalen?",
+    ]
+    for col, example in zip(st.columns(2), examples[:2]):
+        with col:
+            if st.button(example, key="example_" + str(examples.index(example)), use_container_width=True):
                 example_clicked = example
-    if logging_enabled():
-        st.caption("Spørsmål, svar og vurderinger lagres for å forbedre tjenesten. "
-                   "Ikke skriv inn personopplysninger.")
+    for col, example in zip(st.columns(2), examples[2:]):
+        with col:
+            if st.button(example, key="example_" + str(examples.index(example)), use_container_width=True):
+                example_clicked = example
+    st.caption("Ikke skriv person- eller virksomhetssensitive opplysninger. Kontroller viktige detaljer hos kommunen.")
 
 for i, message in enumerate(st.session_state.messages):
     with st.chat_message(message["role"]):
@@ -1279,28 +1667,58 @@ for i, message in enumerate(st.session_state.messages):
         else:
             render_assistant(message, i, last=(i == len(st.session_state.messages) - 1))
 
-question = (st.chat_input("Still et spørsmål om kommunale dokumenter ...") or example_clicked
-            or st.session_state.pop("pending_q", None))
+# Only auto-scroll after a newly generated answer, not on every interaction
+# (e.g. when opening sources or giving feedback).
+if st.session_state.pop("scroll_to_new_answer", False):
+    scroll_to_latest_answer()
+
+written = st.chat_input("Still et spørsmål eller et oppfølgingsspørsmål …", max_chars=1200)
+question = written or example_clicked or st.session_state.pop("pending_q", None)
 if question and question.strip():
+    st.session_state.pop("pending_q", None)
     question = question.strip()[:1200]
     asked = question                                   # det brukeren skrev (vises i chatten)
-    question, spell_fixes = correct_spelling(question)  # brukes til soek og svar
     history = list(st.session_state.messages)
+    followup = is_context_followup(question, history)
+    search_question = contextual_search_query(question, history)
+    st.session_state["last_search_topic"] = search_question[:500]
+    search_question, spell_fixes = correct_spelling(search_question)
+    question = question  # original question is retained for chat display
     st.session_state.messages.append({"role": "user", "content": asked})
     with st.chat_message("user"):
         st.markdown(asked)
     with st.chat_message("assistant"):
+        # Vis spoersmaalet oeverst straks, mens svaret lages under det.
+        scroll_to_latest_answer(max_ms=60000)
         try:
             with st.spinner("Søker i dokumentene ..."):
-                docs, total, _mode, _note = run_search(question, SEARCH_METHOD)
-                docs = diversify(docs)
+                # For references like "these", keep the exact documents used in the
+                # previous answer. A broad FTS search for "registration" alone would
+                # otherwise introduce unrelated events and lose the referent.
+                anchored_docs = previous_answer_sources(history) if followup else []
+                if anchored_docs:
+                    docs = anchored_docs
+                    total = len(docs)
+                    count_context = {"fts_expr": None, "semantic_ids": []}
+                    actual_total = total
+                    all_total = total
+                    raw_docs = [dict(d) for d in docs]
+                else:
+                    docs, total, _mode, _note, count_context = run_search(search_question, SEARCH_METHOD)
+                    actual_total = count_full_search_matches(count_context)
+                    all_total = actual_total
+                    raw_docs = [dict(d) for d in docs]
+                    total = actual_total
+                    docs = diversify(rank_for_question(docs, search_question))
         except sqlite3.Error:
             st.error("Søket feilet. Prøv igjen.")
             st.stop()
         t0 = time.perf_counter()
         status = "ok"
         hide_sources = False   # True naar modellen svarer at ingen kilder er relevante
-        choices = vague_topics(question, docs, total) if docs else []
+        # Ikke stopp svaret ved mange treff. Rangering og filtre skal hjelpe
+        # innbyggeren videre uten aa kreve et nytt spoersmaal.
+        choices = []
         if choices:
             status = "avklaring"
             answer = ("Spørsmålet ditt gir mange treff innen ulike områder. "
@@ -1312,7 +1730,16 @@ if question and question.strip():
         else:
             with st.spinner("Lager svar ..."):
                 try:
-                    answer, _usage = generate(question, docs[:AI_SOURCES], history)
+                    # Follow-ups use earlier topic in retrieval and current wording in the answer.
+                    answer_question = (f"Søketema: {search_question}\n"
+                                       f"Brukerens siste spørsmål: {question}\n"
+                                       + ("Dette er et oppfølgingsspørsmål om tilbudene i forrige svar. "
+                                          "Vurder BARE disse tilbudene; IKKE introduser andre aktiviteter eller arrangementer. "
+                                          "Dersom påmelding, pris eller åpningstid ikke er dokumentert, si det tydelig. "
+                                          if anchored_docs else "")
+                                       + "Svar på siste spørsmål med de oppgitte kildene. "
+                                         "Ikke anta at et tilbud gjelder en bestemt bydel uten dokumentasjon.")
+                    answer, _usage = generate(answer_question, docs[:AI_SOURCES], history if followup else [])
                     answer = normalize_markdown(answer)
                     # Modellen fant ingenting relevant: vis ikke dokumentene (de er da urelaterte).
                     first_lines = answer.strip().splitlines()[:3]   # overskrift + foerste punkt
@@ -1326,13 +1753,24 @@ if question and question.strip():
                 except Exception as exc:
                     status = f"feil: {type(exc).__name__} {error_status(exc) or ''}".strip()
                     if is_transient(exc):
-                        answer = ("Tjenesten er midlertidig opptatt. Vent et minutt og prøv igjen. "
-                                  "Dokumentene som ble funnet, ligger under Kilder.")
+                        code = error_status(exc)
+                        if code == "429":
+                            answer = ("AI-tjenesten har naa en midlertidig bruksgrense (429). "
+                                      "Vent litt og send spørsmålet på nytt. "
+                                      "Dokumenttreffene er fortsatt tilgjengelige nedenfor.")
+                        else:
+                            answer = ("AI-tjenesten svarte ikke akkurat naa "
+                                      f"(feilkode {code or 'timeout'}). Proev igjen om litt. "
+                                      "Dokumenttreffene ligger nedenfor.")
                     else:
                         answer = ("Det oppstod en feil da svaret skulle lages. "
                                   "Dokumentene som ble funnet, ligger under Kilder.")
+        ai_input_ids = [d.get("doc_id") for d in docs[:AI_SOURCES]]
+        if status.startswith("feil:"):
+            print(f"[groq] svar mislyktes: {status}", file=sys.stderr)
         if docs and not hide_sources and not choices:
             answer, docs = renumber_sources(answer, docs)
+        # raw_docs beholdes i opprinnelig sokerekkefolge for senere filterendringer.
         # Svaret lagres som 'content', slik at det ogsaa brukes som samtalehistorikk.
         answer_id = uuid.uuid4().hex[:10]
         note = ("Søkte på " + ", ".join(f"«{r}»" for _, r in spell_fixes)
@@ -1340,7 +1778,11 @@ if question and question.strip():
         message = {"role": "assistant", "content": answer, "note": note,
                    "sources": [] if hide_sources else docs[:SOURCES_MAX], "total": total,
                    "choices": choices, "query": asked,
-                   "id": answer_id}
+                   "filters": {},
+                   "id": answer_id, "raw_docs": raw_docs, "display_docs": docs, "query_corrected": search_question,
+                   "count_context": count_context, "actual_total": actual_total,
+                   "all_total": all_total,
+                   "ai_input_ids": ai_input_ids}
         top = docs[:AI_SOURCES]
         log_event("svar", [
             now_str(), answer_id, tester_id(), st.session_state.session_id, question, answer,
@@ -1349,7 +1791,8 @@ if question and question.strip():
             GROQ_MODEL, f"{time.perf_counter() - t0:.1f}", status,
         ])
         # Vurdering vises foerst etter omlastingen under (unngaar dobbel widget).
-        render_assistant(message, len(st.session_state.messages), show_feedback=False)
+        st.markdown(answer)
     st.session_state.messages.append(message)
+    st.session_state["scroll_to_new_answer"] = True
     # Ny kjoering slik at eksempelknappene forsvinner og «Ny samtale» vises.
     st.rerun()
