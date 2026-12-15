@@ -1,9 +1,9 @@
 """Kommunal dokumentassistent – ChatGPT-lignende Streamlit-grensesnitt.
 Hybrid sok: SQLite FTS5 (nokkelord) + semantisk sok (nomic-embed-text-vektorer
 fra bergen_vec.db), slatt sammen med Reciprocal Rank Fusion.
-VANLIG VISNING for testere: bare Groq, alltid hybrid sok, ingen tekniske detaljer.
+VANLIG VISNING for testere: bare Gemini, alltid hybrid sok, ingen tekniske detaljer.
 (Utviklerversjonen med modellvalg, sokemetode og diagnose ligger i app_utvikler.py.)
-Secrets: GROQ_API_KEY.
+Secrets: GEMINI_API_KEY.
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ SEM_WEIGHT = 0.5            # semantisk liste teller halvt i RRF
 SHORT_QUERY_WORDS = 2       # spoersmaal med saa faa innholdsord regnes som korte
 SHORT_QUERY_MIN_FTS = 10    # kort spoersmaal + minst saa mange noekkelordtreff -> ikke semantisk
 SEARCH_METHOD = "Hybrid"
-GROQ_MODEL = "openai/gpt-oss-120b"  # Alternativ: "llama-3.3-70b-versatile"
+GEMINI_MODEL = "gemini-3.8-flash"
 TRANSIENT_STATUS = ("408", "429", "500", "502", "503", "504")
 AI_SOURCES = 5
 SHOW_SOURCES = 5  # antall dokumenter som vises under «Kilder» foerst
@@ -69,9 +69,9 @@ MAX_CANDIDATES = 15
 MAX_LIST_RESULTS = 300
 PAGE_SIZE = 10  # dokumenter per side i kildelisten
 MAX_CONTEXT_CHARS = 1200
-# gpt-oss bruker tokens paa intern resonnering for selve svaret: god margin.
-GROQ_MAX_OUTPUT_TOKENS = 2000
-GROQ_REASONING_EFFORT = "low"  # gpt-oss: low / medium / high
+# Gemini bruker ogsaa tokens paa intern resonnering.
+GEMINI_MAX_OUTPUT_TOKENS = 2000
+GEMINI_THINKING_LEVEL = "LOW"
 STOPWORDS = set("skjer skjera hva hvilke hvilken hvilket hvordan hvor hvem hvorfor finnes fins har er det den de der som for til fra med om og eller i på av et en jeg vi kan man du dere meg oss blir bli kommunen kommune noen noe innen ved hos gjennom skal vil kunne være the a må ble finn her ei kommuner bydel bydelen bor trenger tilbyr tilbudet sine deres vår vårt".split())
 
 st.markdown("""<style>
@@ -122,10 +122,11 @@ def secret(name):
 
 
 @st.cache_resource(show_spinner=False)
-def groq_client(key):
-    from groq import Groq
-    # max_retries: SDK-en venter og proever igjen ved 429 (for mange forespoersler) og 5xx.
-    return Groq(api_key=key, timeout=45.0, max_retries=0)
+def gemini_client(key):
+    from google import genai
+    from google.genai import types
+    return genai.Client(api_key=key, http_options=types.HttpOptions(
+        timeout=45000, retry_options=types.HttpRetryOptions(attempts=1)))
 
 
 def error_status(exc):
@@ -1139,13 +1140,13 @@ def tables_to_bullets(text):
 
 
 def normalize_markdown(text):
-    """Gi Groq- og Gemini-svar samme utseende i Streamlit.
+    """Gi Gemini-svar ensartet utseende i Streamlit.
 
     - Tabeller blir punktlister.
     - <br> blir linjeskift.
     - Linjer som starter med «•» blir ekte Markdown-underpunkter.
     - «Kontakt: se originaldokument [n]» blir «Kilde: [n]».
-    - Overskrifter blir fet tekst, slik at begge modeller ser like ut.
+    - Overskrifter blir fet tekst, slik at svarene ser like ut.
     """
     text = re.sub(r"<br\s*/?>", "\n", text)
     # gpt-oss skriver noen ganger kilder som 【1†L1-L4】 eller 【1】: gjoer om til [1]
@@ -1172,30 +1173,30 @@ def normalize_markdown(text):
     return re.sub(r"\n{3,}", "\n\n", "\n".join(out)).strip()
 
 
-def generate_groq(user_prompt, recent):
-    key = secret("GROQ_API_KEY")
+def generate_gemini(user_prompt, recent):
+    from google.genai import types
+    key = secret("GEMINI_API_KEY")
     if not key:
-        raise RuntimeError("GROQ_API_KEY mangler i Streamlit Secrets")
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
-    messages += [{"role": m["role"], "content": m["content"][:1200]} for m in recent]
-    messages.append({"role": "user", "content": user_prompt})
-    # gpt-oss resonnerer for den svarer; begrens resonneringen og ikke
-    # returner den, slik at tokenbudsjettet gar til selve svaret.
-    # Andre modeller (f.eks. Llama) tar ikke imot disse parameterne.
-    extra = ({"reasoning_effort": GROQ_REASONING_EFFORT, "include_reasoning": False}
-             if GROQ_MODEL.startswith("openai/gpt-oss") else {})
-    # Ett kontrollert forsok paa nytt ved midlertidig feil. SDK-retries er
-    # deaktivert, slik at vi unngaar flere skjulte, dyre foresporsler.
+        raise RuntimeError("GEMINI_API_KEY mangler i Streamlit Secrets")
+    contents = [types.Content(
+        role="model" if m["role"] == "assistant" else "user",
+        parts=[types.Part.from_text(text=m["content"][:1200])]) for m in recent]
+    contents.append(types.Content(role="user", parts=[types.Part.from_text(text=user_prompt)]))
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        temperature=0.1,
+        max_output_tokens=GEMINI_MAX_OUTPUT_TOKENS,
+        thinking_config=types.ThinkingConfig(thinking_level=GEMINI_THINKING_LEVEL,
+                                             include_thoughts=False),
+    )
     for attempt in range(2):
         try:
-            result = groq_client(key).chat.completions.create(
-                model=GROQ_MODEL, messages=messages, temperature=0.1,
-                max_tokens=GROQ_MAX_OUTPUT_TOKENS, extra_body=extra,
-            )
+            result = gemini_client(key).models.generate_content(
+                model=GEMINI_MODEL, contents=contents, config=config)
             break
         except Exception as exc:
             code = error_status(exc)
-            print(f"[groq] forsok={attempt + 1} modell={GROQ_MODEL} "
+            print(f"[gemini] forsok={attempt + 1} modell={GEMINI_MODEL} "
                   f"status={code or 'ukjent'} feil={safe_api_error(exc)}", file=sys.stderr)
             if attempt or not is_transient(exc):
                 raise
@@ -1210,15 +1211,19 @@ def generate_groq(user_prompt, recent):
             if wait > 12:
                 raise
             time.sleep(max(1.0, wait))
-    choice = result.choices[0]
-    text = (choice.message.content or "").strip()
+    candidates = result.candidates or []
+    candidate = candidates[0] if candidates else None
+    parts = getattr(getattr(candidate, "content", None), "parts", None) or []
+    text = "".join(p.text or "" for p in parts if not getattr(p, "thought", False)).strip()
     if not text:
-        text = TRUNCATED_TEXT.format(reason=getattr(choice, "finish_reason", "ukjent"))
-    usage = getattr(result, "usage", None)
+        text = TRUNCATED_TEXT.format(reason=getattr(candidate, "finish_reason", "ukjent"))
+    usage = result.usage_metadata
+    output = getattr(usage, "candidates_token_count", None)
+    thoughts = getattr(usage, "thoughts_token_count", None)
     return text, {
-        "input": getattr(usage, "prompt_tokens", None),
-        "output": getattr(usage, "completion_tokens", None),
-        "model": GROQ_MODEL,
+        "input": getattr(usage, "prompt_token_count", None),
+        "output": (output or 0) + (thoughts or 0) if output is not None or thoughts is not None else None,
+        "model": GEMINI_MODEL,
     }
 
 
@@ -1226,7 +1231,7 @@ def generate(question, docs, history):
     user_prompt = (f"SPØRSMÅL: {question}\n\nKILDER (bruk bare disse):\n{context(docs)}"
                    + FORMAT_REMINDER)
     recent = [m for m in history[-2:] if m.get("role") in ("user", "assistant") and m.get("content")]
-    return generate_groq(user_prompt, recent)
+    return generate_gemini(user_prompt, recent)
 
 
 # ---------------------------------------------------------------------------
@@ -1767,7 +1772,7 @@ if question and question.strip():
                                   "Dokumentene som ble funnet, ligger under Kilder.")
         ai_input_ids = [d.get("doc_id") for d in docs[:AI_SOURCES]]
         if status.startswith("feil:"):
-            print(f"[groq] svar mislyktes: {status}", file=sys.stderr)
+            print(f"[gemini] svar mislyktes: {status}", file=sys.stderr)
         if docs and not hide_sources and not choices:
             answer, docs = renumber_sources(answer, docs)
         # raw_docs beholdes i opprinnelig sokerekkefolge for senere filterendringer.
@@ -1788,7 +1793,7 @@ if question and question.strip():
             now_str(), answer_id, tester_id(), st.session_state.session_id, question, answer,
             total, " | ".join(f"[{i}] {d.get('tittel') or ''} <{d.get('url') or ''}>"
                               for i, d in enumerate(top, 1)),
-            GROQ_MODEL, f"{time.perf_counter() - t0:.1f}", status,
+            GEMINI_MODEL, f"{time.perf_counter() - t0:.1f}", status,
         ])
         # Vurdering vises foerst etter omlastingen under (unngaar dobbel widget).
         st.markdown(answer)
